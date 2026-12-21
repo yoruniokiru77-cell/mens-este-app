@@ -1,0 +1,14 @@
+.release-artifacts
+prototypes
+tests
+release-prep
+v2
+.agents
+.codex
+AGENTS.md
+CLAUDE.md
+docs
+arrival.html
+arrival.js
+arrival.css
+assets/arrival-integration.js

@@ -456,7 +456,7 @@ div[id$="-modal"] > div[style*="background: var(--surface)"] {
   to   { transform: translateX(-50%) translateY(0);    opacity: 1; }
 }
 </style>
-</head>
+<script src="/assets/ui-config.js"></script><link id="salon-redesign-css" rel="stylesheet" href="/assets/redesign.css" media="not all"><script>if(window.__SALON_REDESIGN__ === true)document.getElementById("salon-redesign-css").media="all";</script><script src="/assets/home-status.js"></script></head>
 <body>
 
 <!-- 初期ローディング（JS読み込み前に表示） -->
@@ -640,7 +640,7 @@ div[id$="-modal"] > div[style*="background: var(--surface)"] {
         </div>
         <div class="form-group">
           <label>セラピスト</label>
-          <select id="resv-therapist" onchange="checkInterval();populateNominationSelects(this.value)"></select>
+          <select id="resv-therapist" onchange="onReservationTherapistChange()"></select>
         </div>
       </div>
       <div class="grid2">
@@ -2866,6 +2866,58 @@ function _calcPayroll(row, storeSettings, opts = {}) {
 }
 
 // -------- Supabaseクエリ → 旧GASレスポンス形式に変換 --------
+// 欠勤確定は、お休み承認・勤怠設定で同じ営業日と予約取消処理を使う。
+function _attendanceBusinessDay(iso) {
+  const cutoff = Number(window._bizCutoffHour ?? 3);
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) throw new Error('日時を確認してください');
+  return new Date(ms + (9 - cutoff) * 3600000).toISOString().slice(0, 10);
+}
+function _attendanceDayRange(day) {
+  const date = String(day || '').replace(/\//g, '-');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error('シフト日付を確認してください');
+  const cutoff = Number(window._bizCutoffHour ?? 3);
+  const start = Date.parse(date + 'T' + String(cutoff).padStart(2, '0') + ':00:00+09:00');
+  if (!Number.isFinite(start)) throw new Error('シフト日付を確認してください');
+  return { from: new Date(start).toISOString(), to: new Date(start + 86400000).toISOString() };
+}
+async function _assertTherapistNotAbsent(therapist, date) {
+  if (!therapist || therapist === '__unassigned__') return;
+  const day = _attendanceBusinessDay(new Date(date).toISOString());
+  const { data, error } = await _sb.from('shifts').select('attendance_type,is_dayoff_request')
+    .eq('store_id', STORE_ID).eq('therapist_name', therapist).eq('date', day).eq('status', 'approved');
+  if (error) throw new Error('出勤状態を確認できません: ' + error.message);
+  if ((data || []).some(s => s.is_dayoff_request || ['absent','pre_absent','noshow'].includes(s.attendance_type))) {
+    throw new Error('このセラピストは対象営業日のお休み・欠勤が確定しているため予約できません');
+  }
+}
+async function _finalizeShiftAbsence(row, type, dayoffApproval = false) {
+  const store = STORE_ID;
+  const { data: shift, error: readError } = await _sb.from('shifts')
+    .select('id,store_id,therapist_name,date,is_dayoff_request,status')
+    .eq('id', row).eq('store_id', store).single();
+  if (readError || !shift || !shift.therapist_name) throw new Error('対象シフトを確認できません: ' + (readError?.message || 'シフトなし'));
+  if (dayoffApproval && (!shift.is_dayoff_request || shift.status === 'rejected')) throw new Error('承認できるお休み申請ではありません');
+  const attendance = dayoffApproval ? (shift.date === _attendanceBusinessDay(new Date().toISOString()) ? 'absent' : 'pre_absent') : type;
+  if (!['absent','pre_absent','noshow'].includes(attendance)) throw new Error('欠勤の種類を確認してください');
+  const range = _attendanceDayRange(shift.date);
+  // 取消失敗時にはシフトを欠勤確定にしない。顧客のキャンセル回数は加算しない。
+  const { data: cancelled, error: cancelError } = await _sb.from('reservations')
+    .update({status:'cancelled', cancel_reason:'therapist'})
+    .eq('store_id', store).eq('therapist_name', shift.therapist_name)
+    .gte('date', range.from).lt('date', range.to).neq('status','cancelled').select('id');
+  if (cancelError) throw new Error('予約キャンセルに失敗したため欠勤を確定できません: ' + cancelError.message);
+  const update = { attendance_type: attendance };
+  const { error: siblingsError } = await _sb.from('shifts').update(update)
+    .eq('store_id', store).eq('therapist_name', shift.therapist_name).eq('date', shift.date).eq('status','approved');
+  if (siblingsError) throw new Error('予約は取消済みですが、同日のシフト更新に失敗しました。再実行してください: ' + siblingsError.message);
+  const selectedUpdate = dayoffApproval ? {...update,status:'approved',approved_at:new Date().toISOString()} : update;
+  const { error: updateError } = await _sb.from('shifts').update(selectedUpdate).eq('id', row).eq('store_id', store);
+  if (updateError) throw new Error('予約は取消済みですが、シフト確定に失敗しました。再実行してください: ' + updateError.message);
+  clearCache();
+  return {ok:true, attendanceType:attendance, cancelledCount:(cancelled || []).length};
+}
+
 async function apiGet(action, params = {}) {
   switch(action) {
 
@@ -3071,6 +3123,7 @@ async function apiGet(action, params = {}) {
     }
 
     case 'addReservation': {
+      await _assertTherapistNotAbsent(params.therapist, params.date);
       // 新規客判定：電話番号ベースで過去売上を確認
       let isNewCustomer = false;
       const custTel = (params.tel || '').replace(/[-\s]/g, '');
@@ -3087,7 +3140,7 @@ async function apiGet(action, params = {}) {
       } catch(e) { isNewCustomer = false; }
 
       const _isUnassigned = params.therapist === '__unassigned__';
-      const { error } = await _sb.from('reservations').insert({
+      const { data: createdReservation, error } = await _sb.from('reservations').insert({
         store_id:        STORE_ID,
         therapist_name:  _isUnassigned ? null : params.therapist,
         therapist_id:    _isUnassigned ? null : await _getTherapistId(params.therapist),
@@ -3105,12 +3158,13 @@ async function apiGet(action, params = {}) {
         is_new_customer: isNewCustomer,
         is_unassigned:   _isUnassigned,
         memo:            params.memo || null
-      });
+      }).select('id').single();
       if (error) throw new Error(error.message);
-      return { ok: true, isNewCustomer };
+      return { ok: true, isNewCustomer, id: createdReservation.id };
     }
 
     case 'updateReservation': {
+      await _assertTherapistNotAbsent(params.therapist, params.date);
       const { error } = await _sb.from('reservations').update({
         therapist_name: params.therapist,
         therapist_id:   await _getTherapistId(params.therapist),
@@ -3818,25 +3872,7 @@ async function apiGet(action, params = {}) {
     }
 
     case 'approveDayoffRequest': {
-      // 当日 → absent（当日欠勤）、それ以外 → pre_absent（事前欠勤）
-      const todayStr = new Date().toISOString().slice(0, 10);
-      const shiftDateStr = (params.date || '').replace(/\//g, '-');
-      const attType = shiftDateStr === todayStr ? 'absent' : 'pre_absent';
-      // このお休み申請を承認
-      const { error } = await _sb.from('shifts').update({
-        status:          'approved',
-        attendance_type: attType,
-        approved_at:     new Date().toISOString()
-      }).eq('id', params.row).eq('store_id', STORE_ID);
-      if (error) throw new Error(error.message);
-      // 同日・同セラピストの他の承認済みシフトにも attendance_type を反映
-      await _sb.from('shifts').update({ attendance_type: attType })
-        .eq('store_id', STORE_ID)
-        .eq('therapist_name', params.therapist)
-        .eq('date', shiftDateStr)
-        .eq('status', 'approved')
-        .eq('is_dayoff_request', false);
-      return { ok: true, attendanceType: attType };
+      return _finalizeShiftAbsence(params.row, null, true);
     }
 
     case 'rejectDayoffRequest': {
@@ -3849,25 +3885,13 @@ async function apiGet(action, params = {}) {
     }
 
     case 'setAttendance': {
-      // 勤怠ステータス設定: attendance_type = normal/absent/noshow/early_leave/late
-      const upd = { attendance_type: params.attendanceType || 'normal' };
-      const { error } = await _sb.from('shifts').update(upd).eq('id', params.row);
+      const type = params.attendanceType || 'normal';
+      if (['absent','pre_absent','noshow'].includes(type)) return _finalizeShiftAbsence(params.row, type);
+      if (!['normal','early_leave','late'].includes(type)) throw new Error('勤怠の種類を確認してください');
+      const { error } = await _sb.from('shifts').update({attendance_type:type}).eq('id',params.row).eq('store_id',STORE_ID);
       if (error) throw new Error(error.message);
-      // 欠勤・無断欠勤の場合は予約をキャンセル
-      if (params.attendanceType === 'absent' || params.attendanceType === 'noshow') {
-        // その日のセラピストの予約をキャンセル
-        const { data: shiftData } = await _sb.from('shifts').select('therapist_name,date').eq('id', params.row).single();
-        if (shiftData) {
-          await _sb.from('reservations')
-            .update({ status: 'cancelled' })
-            .eq('store_id', STORE_ID)
-            .eq('therapist_name', shiftData.therapist_name)
-            .gte('date', shiftData.date + 'T00:00:00+09:00')
-            .lte('date', shiftData.date + 'T23:59:59+09:00')
-            .neq('status', 'cancelled');
-        }
-      }
-      return { ok: true };
+      clearCache();
+      return {ok:true};
     }
 
     case 'assignRoomToShift': {
@@ -6858,7 +6882,7 @@ async function loadDayoffPendingPanel() {
 }
 
 async function approveDayoffRequest(row, therapist, date) {
-  if (!confirm(`${therapist} さんの ${date} のお休み申請を承認しますか？`)) return;
+  if (!await _confirm(`${therapist} さんの ${date} のお休みを承認し、対象営業日の予約をセラピスト都合でキャンセルします。よろしいですか？`)) return;
   try {
     showOverlay();
     const result = await apiGet('approveDayoffRequest', { row, therapist, date });
@@ -7584,7 +7608,7 @@ async function confirmAttendance() {
 
   const needsConfirm = type === 'absent' || type === 'noshow';
   if (needsConfirm) {
-    if (!confirm('欠勤・無断欠勤として記録します。\nその日の予約は自動でキャンセルされます。\nよろしいですか？')) return;
+    if (!await _confirm('欠勤・無断欠勤として記録します。\n対象営業日（深夜分を含む）の予約はセラピスト都合でキャンセルされます。\nよろしいですか？')) return;
   }
 
   try {
@@ -10137,48 +10161,49 @@ async function lookupCustomer(type) {
   } catch(e) { console.warn('lookup error:', e); }
 }
 
+let _autoHonshimeiRequest = 0;
+async function onReservationTherapistChange() {
+  _autoHonshimeiRequest++;
+  void checkInterval();
+  // 予約フォームだけを更新し、売上入力中の指名区分は保持する。
+  const salesNomination = document.getElementById('sales-nomination');
+  const salesValue = salesNomination?.value;
+  populateNominationSelects(document.getElementById('resv-therapist').value);
+  if (salesNomination && salesValue !== undefined) salesNomination.value = salesValue;
+  const nomination = document.getElementById('resv-nomination');
+  if (nomination?.value === 'honshimei') nomination.value = 'nomination';
+  const name = document.getElementById('resv-customer-name')?.value?.trim();
+  const tel = document.getElementById('resv-customer-tel-full')?.value?.trim() || document.getElementById('resv-customer-tel')?.value?.trim();
+  const therapist = document.getElementById('resv-therapist').value;
+  if (!name || !tel || !therapist || therapist === '__unassigned__') return;
+  await checkAutoHonshimei(null, null);
+}
 async function checkAutoHonshimei(customerNo, infoEl) {
+  const request = ++_autoHonshimeiRequest;
+  const nominationEl = document.getElementById('resv-nomination');
+  const currentNom = nominationEl?.value || 'free';
+  const store = STORE_ID;
+  const therapistName = document.getElementById('resv-therapist').value;
+  const phone = () => document.getElementById('resv-customer-tel-full')?.value?.trim() || document.getElementById('resv-customer-tel')?.value?.trim() || '';
+  const name = () => document.getElementById('resv-customer-name')?.value?.trim() || '';
+  const tel = phone(), customerName = name(), editingId = window._editResvRow || null;
+  if (!nominationEl || !therapistName || therapistName === '__unassigned__' || !tel || !customerName) return;
+  const current = () => request === _autoHonshimeiRequest && store === STORE_ID && therapistName === document.getElementById('resv-therapist').value && tel === phone() && customerName === name() && nominationEl.value === currentNom && editingId === (window._editResvRow || null);
   try {
-    const settings     = await apiGet('getStoreSettings');
-    const autoOn       = !!settings.auto_honshimei;
-    const nominationEl = document.getElementById('resv-nomination');
-    const currentNom   = nominationEl ? nominationEl.value : 'free';
-
-    // 自動昇格OFFかつフリーの場合は変更しない
-    if (!autoOn && currentNom === 'free') {
-      if (infoEl) { infoEl.textContent = '✓ 顧客情報を取得しました'; infoEl.style.color = 'var(--success)'; }
-      return;
-    }
-
-    const therapistName = document.getElementById('resv-therapist').value;
-    const tel = document.getElementById('resv-customer-tel-full').value.trim()
-             || document.getElementById('resv-customer-tel').value.trim();
-    // お客様名または電話番号が未入力の場合は自動昇格しない
-    const customerName = document.getElementById('resv-customer-name')?.value?.trim() || '';
-    if (!therapistName || !tel || !customerName) {
-      if (infoEl) { infoEl.textContent = '✓ 顧客情報を取得しました'; infoEl.style.color = 'var(--success)'; }
-      return;
-    }
-
-    // 該当セラピストへの来店履歴チェック（電話番号ベース）
-    const { data } = await _sb.from('sales')
-      .select('id')
-      .eq('store_id', STORE_ID)
-      .eq('therapist_name', therapistName)
-      .eq('customer_tel', tel)
-      .limit(1);
-
-    if (data && data.length > 0) {
-      // 来店履歴あり → 本指名に自動変更
-      nominationEl.value = 'honshimei';
-      if (infoEl) { infoEl.textContent = '✓ 顧客情報を取得しました（来店履歴あり → 本指名に自動設定）'; infoEl.style.color = 'var(--success)'; }
-    } else {
-      if (infoEl) { infoEl.textContent = '✓ 顧客情報を取得しました（初来店）'; infoEl.style.color = 'var(--success)'; }
-    }
-  } catch(e) {
-    console.warn('autoHonshimei error:', e);
-    if (infoEl) { infoEl.textContent = '✓ 顧客情報を取得しました'; infoEl.style.color = 'var(--success)'; }
-  }
+    const settings = await apiGet('getStoreSettings');
+    if (!current() || (!settings.auto_honshimei && currentNom === 'free')) return;
+    // 来店判定はキャンセルを除く過去の予約。編集中の予約自身は除外する。
+    let query = _sb.from('reservations').select('id').eq('store_id', store)
+      .eq('therapist_name', therapistName).eq('customer_tel', tel)
+      .neq('status', 'cancelled').lt('date', new Date().toISOString());
+    if (editingId) query = query.neq('id', editingId);
+    const {data,error} = await query.limit(1);
+    if (error) throw error;
+    if (!current()) return;
+    if (data?.length) nominationEl.value = 'honshimei';
+    else if (currentNom === 'honshimei') nominationEl.value = 'nomination';
+    if (infoEl) { infoEl.textContent = data?.length ? '✓ 来店履歴あり → 本指名に設定しました' : '✓ このセラピストへの来店履歴はありません'; infoEl.style.color = 'var(--success)'; }
+  } catch(e) { console.warn('autoHonshimei error:', e); }
 }
 
 // 予約保存時に顧客マスタに自動登録
@@ -12276,12 +12301,17 @@ async function loadShiftCalendar(resort) {
   const month = days[0].getFullYear() + '-' + String(days[0].getMonth()+1).padStart(2,'0');
 
   try {
-    // セラピストマスタとシフトを並行取得
+    const calendarStore = STORE_ID;
+    // シフトとルームマスタを並行取得（表示順は店舗のマスタに従う）
     const month2 = days[days.length-1].getFullYear() + '-' + String(days[days.length-1].getMonth()+1).padStart(2,'0');
-    const [shiftsData, shiftsData2] = await Promise.all([
+    const [shiftsData, shiftsData2, roomMaster] = await Promise.all([
       apiGet('getShifts', { month }),
-      month !== month2 ? apiGet('getShifts', { month: month2 }) : Promise.resolve([])
+      month !== month2 ? apiGet('getShifts', { month: month2 }) : Promise.resolve([]),
+      apiGet('getRoomMaster', {})
     ]);
+    if (calendarStore !== STORE_ID) return;
+    _calRoomMaster = roomMaster || [];
+    _calRoomMasterStore = calendarStore;
     if (!therapists.length) therapists = await apiGet('getTherapists');
 
     let data = shiftsData.concat(shiftsData2);
@@ -12357,6 +12387,8 @@ async function loadShiftCalendar(resort) {
 
 // カレンダー表示モード（'therapist'=縦軸セラピスト, 'date'=日付順）
 let _calViewMode = 'therapist';
+let _calRoomMaster = [];
+let _calRoomMasterStore = null;
 // 日付順ビューの期間モード（'week'=週, 'month'=月）
 let _calDateRangeMode = 'week';
 let _calendarMonthOffset = 0; // 0=今月, 1=来月, -1=先月
@@ -12993,7 +13025,7 @@ async function _calMenuApproveFromRejected() {
 async function _calMenuDayoffApprove() {
   _closeCalMenu();
   const s = _calMenuShift;
-  if (!await _confirm(s.therapist + ' さんの ' + s.date.slice(5).replace('/','/') + ' のお休み申請を承認しますか？')) return;
+  if (!await _confirm(s.therapist + ' さんの ' + s.date.slice(5).replace('/','/') + ' のお休みを承認し、対象営業日の予約をセラピスト都合でキャンセルします。よろしいですか？')) return;
   try {
     showOverlay();
     await apiGet('approveDayoffRequest', { row: s.row, therapist: s.therapist, date: s.date });
@@ -13215,6 +13247,21 @@ function _calShiftBadge(s) {
     ${att}
   </div>`;
 }
+// 日付内の表示順: ルームマスタの表示順 → 同ルームの開始時刻（27時ルール）。
+function _sortCalendarDayShifts(shifts, roomMaster) {
+  const rooms = (roomMaster || []).map((r,i)=>({...r,index:i})).sort((a,b)=>Number(a.order ?? a.display_order ?? 0)-Number(b.order ?? b.display_order ?? 0)||a.index-b.index);
+  const byId = new Map(), byName = new Map();
+  rooms.forEach((r,i)=>{const id=r.id || r.row;if(id)byId.set(String(id),i);if(r.name&&!byName.has(r.name))byName.set(r.name,i);});
+  const rank = s => {const id=s.roomId || s.room_id;return id&&byId.has(String(id))?byId.get(String(id)):byName.has(s.roomName)?byName.get(s.roomName):Infinity;};
+  const minute = value => {const m=/^(\d{1,2}):(\d{2})/.exec(value || '');if(!m)return Infinity;let h=Number(m[1]);if(h<Number(window._bizCutoffHour ?? 3))h+=24;return h*60+Number(m[2]);};
+  return [...shifts].sort((a,b)=>{
+    const ra=rank(a),rb=rank(b);if(ra!==rb)return ra<rb?-1:1;
+    // マスタにない旧ルームも同名でまとめ、ルーム未設定は最後にする。
+    if(ra===Infinity){const an=a.roomName || '',bn=b.roomName || '';if(an!==bn)return !an?1:!bn?-1:an.localeCompare(bn,'ja');}
+    const ta=minute(a.startTime),tb=minute(b.startTime);if(ta!==tb)return ta<tb?-1:1;
+    return 0;
+  });
+}
 function renderShiftCalendar(el, days, shifts) {
   // キャッシュ保存
   _calDaysCache   = days;
@@ -13222,6 +13269,7 @@ function renderShiftCalendar(el, days, shifts) {
 
   const today = fmtCalDate(new Date());
   const isMonthMode = _calDateRangeMode === 'month';
+  const roomMaster = _calRoomMasterStore === STORE_ID ? _calRoomMaster : [];
 
   if (_calViewMode === 'therapist') {
     // ======== 縦軸セラピスト・横軸日付 ========
@@ -13310,7 +13358,7 @@ function renderShiftCalendar(el, days, shifts) {
                 ${days.map((d, i) => {
                   const dateStr = fmtCalDate(d);
                   const isToday = dateStr === today;
-                  const dayShifts = (byThDate[th] || {})[dateStr] || [];
+                  const dayShifts = _sortCalendarDayShifts((byThDate[th] || {})[dateStr] || [], roomMaster);
                   return `<td style="vertical-align:top;padding:3px 2px;border-bottom:1px solid var(--border);border-right:1px solid var(--border);${isToday ? 'background:rgba(233,69,96,0.04)' : ''}"
                     data-th="${th}" data-date="${dateStr}"
                     ondblclick="openCalAddShift(this.dataset.th, this.dataset.date)">
@@ -13351,7 +13399,7 @@ function renderShiftCalendar(el, days, shifts) {
       const listHtml = days.map(d => {
         const dateStr = fmtCalDate(d);
         const isToday = dateStr === today;
-        const dayShifts = (byDate[dateStr] || []).sort((a, b) => a.startTime.localeCompare(b.startTime));
+        const dayShifts = _sortCalendarDayShifts(byDate[dateStr] || [], roomMaster);
         const dow = WDAYS[d.getDay()];
         const isSun = d.getDay() === 0;
         const isSat = d.getDay() === 6;
@@ -13389,7 +13437,7 @@ function renderShiftCalendar(el, days, shifts) {
               <tr>
                 ${days.map((d, i) => {
                   const dateStr = fmtCalDate(d);
-                  const dayShifts = byDate[dateStr] || [];
+                  const dayShifts = _sortCalendarDayShifts(byDate[dateStr] || [], roomMaster);
                   const isToday = dateStr === today;
                   return `<td style="vertical-align:top;padding:4px 2px;border-right:1px solid var(--border);min-width:68px;${isToday ? 'background:rgba(233,69,96,0.04)' : ''}">
                     ${dayShifts.length ? dayShifts.map(s => _calDateCard(s)).join('')
@@ -14195,7 +14243,11 @@ async function openAssignTherapistModal(resvId, idx) {
     if (!name) return;
     try {
       showOverlay();
-      await _sb.from('reservations').update({ therapist_name: name, is_unassigned: false }).eq('id', resvId);
+      const {data: assignTarget,error: assignReadError} = await _sb.from('reservations').select('date,status').eq('id',resvId).eq('store_id',STORE_ID).single();
+      if (assignReadError || !assignTarget || assignTarget.status === 'cancelled') throw new Error('対象予約を確認できません');
+      await _assertTherapistNotAbsent(name, assignTarget.date);
+      const {error: assignError} = await _sb.from('reservations').update({ therapist_name: name, is_unassigned: false }).eq('id', resvId).eq('store_id',STORE_ID);
+      if (assignError) throw new Error(assignError.message);
       // LINE通知
       const t = therapists.find(th => th.name === name);
       if (t && t.userId) {
@@ -14305,6 +14357,7 @@ async function copyResvGuideByIdx(idx) {
     });
 
     window._resvGuideText = copyText3;
+    window.SalonArrival?.attach(r.row || r.id, window._resvGuideSummary);
     const guideWrapEl3  = document.getElementById('resv-complete-guide-wrap');
     const guideEl3      = document.getElementById('resv-complete-guide');
     const copyBtnEl3    = document.getElementById('resv-complete-copy-btn');
@@ -14702,7 +14755,7 @@ async function submitReservation() {
     try {
       const check = await apiGet('checkCustomerStatus', { customerNo, tel, customerName, therapist: therapistName });
       if (!check.allowed) { alert('⛔ 予約できません\n' + check.reason); return; }
-      if (check.warning)  { if (!confirm('⚠ ' + check.reason + '\n予約を続けますか？')) return; }
+      if (check.warning)  { if (!await _confirm('⚠ ' + check.reason + '\n予約を続けますか？', '予約を続ける', 'キャンセル')) return; }
     } catch(e) { console.warn('status check error:', e); }
   }
 
@@ -14813,7 +14866,7 @@ async function submitReservation() {
     _logOperation('reservation_create', null, { therapist: therapistName, date: dateVal, course: mins, customer: customerName, nomination });
 
     // 予約完了モーダル表示
-    await showResvCompleteModal({ therapistName, dateVal, mins, coursePrice, nomFee, discount, nomination, customerName, customerNo, myShift });
+    await showResvCompleteModal({ reservationId: addedResv.id, therapistName, dateVal, mins, coursePrice, nomFee, discount, nomination, customerName, customerNo, myShift });
 
     loadReservations();
     resetResvForm();
@@ -14892,6 +14945,7 @@ function buildGuideText({ dateDisp, mins, price, nomFee, discount, therapistDisp
 }
 
 function buildGuideInfo({ dateDisp, mins, price, nomFee, discount, therapistDisp, guideText, customerName }) {
+  window._resvGuideSummary = (STORE_NAMES[STORE_ID] || '') + '\n' + dateDisp + '～\n' + mins + '分コース';
   const isNeverland = STORE_ID === NEVERLAND_STORE_ID;
   const copyText = buildGuideText({ dateDisp, mins, price, nomFee, discount, therapistDisp, guideText });
   if (isNeverland) {
@@ -14982,6 +15036,7 @@ async function showResvCompleteModal(p) {
   }
   copyBtn.style.display = '';
 
+  window.SalonArrival?.attach(p.reservationId, window._resvGuideSummary);
   // flexで表示（_showModalはdisplay:blockにするためここで直接指定）
   document.getElementById('resv-complete-modal').style.display = 'flex';
 }
@@ -14998,6 +15053,8 @@ async function saveAndSendLine() {
   if (lineBtn && lineBtn.disabled) return;
   if (lineBtn) { lineBtn.disabled = true; lineBtn.textContent = '送信中...'; }
 
+  // 顧客確認で中断した場合も finally で送信ボタンを復旧する。
+  try {
   const customerNo2 = document.getElementById('resv-customer-no').value;
   const tel2 = document.getElementById('resv-customer-tel-full').value || document.getElementById('resv-customer-tel').value;
   const therapistName2 = document.getElementById('resv-therapist').value;
@@ -15005,11 +15062,10 @@ async function saveAndSendLine() {
     try {
       const check = await apiGet('checkCustomerStatus', { customerNo: customerNo2, tel: tel2, therapist: therapistName2 });
       if (!check.allowed) { alert('⛔ 予約できません\n' + check.reason); return; }
-      if (check.warning) { if (!confirm('⚠ ' + check.reason + '\n予約を続けますか？')) return; }
+      if (check.warning) { if (!await _confirm('⚠ ' + check.reason + '\n予約を続けますか？', '予約を続ける', 'キャンセル')) return; }
     } catch(e) { console.warn(e); }
   }
   showOverlay();
-  try {
     const mins   = getCourseMinutes('resv');
     const price  = getCoursePrice('resv');
     const therapistName = document.getElementById('resv-therapist').value;
@@ -15226,6 +15282,7 @@ async function saveAndSendLine() {
 
       // テキストをモーダルに表示（iOS Safari対応）
       window._resvGuideText = copyText;
+      window.SalonArrival?.attach(resvResult.id, window._resvGuideSummary);
       const infoEl2      = document.getElementById('resv-complete-info');
       const guideWrapEl  = document.getElementById('resv-complete-guide-wrap');
       const guideEl2     = document.getElementById('resv-complete-guide');
@@ -16450,6 +16507,7 @@ async function submitHimeReservation() {
       hime_requested_by: therapistName,
       memo:          memo || null
     };
+    await _assertTherapistNotAbsent(therapistName, insertData.date);
     console.log('姫予約INSERT data:', JSON.stringify(insertData));
     const { data: inserted, error } = await _sb.from('reservations').insert(insertData).select().single();
 
@@ -16777,6 +16835,7 @@ async function confirmHimeApprove() {
       });
 
       window._resvGuideText = copyText4;
+      window.SalonArrival?.attach(resvId, window._resvGuideSummary);
       const guideWrapEl4  = document.getElementById('resv-complete-guide-wrap');
       const guideEl4      = document.getElementById('resv-complete-guide');
       const copyBtnEl4    = document.getElementById('resv-complete-copy-btn');
@@ -18752,7 +18811,7 @@ window.addEventListener('DOMContentLoaded', init);
     <!-- 固定フッター -->
     <div style="padding:14px 20px;border-top:1px solid var(--border);display:flex;gap:8px;flex-shrink:0">
       <button class="btn btn-primary" style="flex:1" onclick="_hideModal('resv-complete-modal')">閉じる</button>
-      <button id="resv-complete-copy-btn" class="btn btn-secondary" style="display:none;flex:1" onclick="copyResvGuide()">📋 コピー</button>
+      <button id="resv-complete-copy-btn" class="btn btn-secondary" style="display:none;flex:1" onclick="copyResvGuide()">従来の案内文をコピー</button>
     </div>
   </div>
 </div>
@@ -18878,5 +18937,5 @@ window.addEventListener('DOMContentLoaded', init);
   </div>
 </div>
 
-</body>
+<script src="/assets/redesign.js"></script></body>
 </html>
