@@ -1270,6 +1270,11 @@ div[id$="-modal"] > div[style*="background: var(--surface)"] {
         </div>
         <button class="btn btn-primary" onclick="loadCustomerMaster()">検索</button>
       </div>
+      <div class="form-group" style="max-width:360px;margin-bottom:14px">
+        <label for="master-therapist-filter">担当したセラピストで絞り込む</label>
+        <select id="master-therapist-filter" onchange="loadCustomerMaster()"><option value="">すべてのセラピスト</option></select>
+        <p id="master-therapist-filter-note" style="font-size:12px;color:var(--muted);margin:6px 0" aria-live="polite">選択すると、売上入力済みのお客様を表示します。NG・注意のお客様も含みます。</p>
+      </div>
       <!-- 新規登録 -->
       <details style="margin-bottom:14px">
         <summary style="cursor:pointer;font-size:13px;color:var(--muted);padding:8px 0">＋ 新規顧客を手動登録</summary>
@@ -2918,6 +2923,34 @@ async function _finalizeShiftAbsence(row, type, dayoffApproval = false) {
   return {ok:true, attendanceType:attendance, cancelledCount:(cancelled || []).length};
 }
 
+// 担当顧客は売上入力済みの実績で判定。電話番号をキーとし、店舗をまたいで結合しない。
+async function _getTherapistCustomerMaster(params) {
+  const store = STORE_ID, page = Math.max(0, Number(params.page) || 0), perPage = 500;
+  const empty = {list:[],total:0,page,perPage};
+  const {data:therapist,error} = await _sb.from('therapists').select('id,name').eq('store_id',store).eq('active',true).eq('id',params.therapistId).maybeSingle();
+  if(error)throw new Error(error.message);
+  if(!therapist)return empty;
+  async function all(make){const rows=[];for(let offset=0;;offset+=500){const {data,error}=await make().range(offset,offset+499);if(error)throw new Error(error.message);rows.push(...(data||[]));if(!data||data.length<500)return rows;}}
+  const until = new Date().toISOString();
+  const sales = () => _sb.from('sales').select('id,therapist_id,therapist_name,customer_tel,customer_name,date').eq('store_id',store).lte('date',until).order('id');
+  const [identified,legacy] = await Promise.all([
+    all(()=>sales().eq('therapist_id',therapist.id)),
+    all(()=>sales().is('therapist_id',null).eq('therapist_name',therapist.name))
+  ]);
+  const normalize = value => String(value||'').normalize('NFKC').replace(/[\s()\-]/g,'').replace(/^\+81/,'0');
+  const attended = identified.concat(legacy), phones = new Set(attended.map(r=>normalize(r.customer_tel)).filter(Boolean));
+  if(!phones.size)return empty;
+  const customers = await all(()=>_sb.from('customers').select('*').eq('store_id',store).order('name').order('id'));
+  const masters = new Map(), rank = {normal:0,'注意':1,NG:2,'出禁':3};
+  for(const c of customers){const tel=normalize(c.tel);if(!phones.has(tel))continue;const previous=masters.get(tel);if(!previous){masters.set(tel,{...c});continue;}const chosen=(rank[c.status]||0)>(rank[previous.status]||0)?{...c}:previous;chosen.ng_therapists=[...new Set([...(previous.ng_therapists||[]),...(c.ng_therapists||[])])];masters.set(tel,chosen);}
+  const results = [...masters.values()];
+  for(const r of attended){const tel=normalize(r.customer_tel);if(!tel||masters.has(tel))continue;const c={name:r.customer_name||'お名前未登録',tel,status:'未登録',_historyOnly:true};masters.set(tel,c);results.push(c);}
+  const search=String(params.search||'').toLowerCase(), telSearch=normalize(search);
+  const filtered=results.filter(c=>!search||String(c.name||'').toLowerCase().includes(search)||normalize(c.tel).includes(telSearch)).sort((a,b)=>String(a.name||'').localeCompare(String(b.name||''),'ja')||normalize(a.tel).localeCompare(normalize(b.tel)));
+  const list=filtered.slice(page*perPage,(page+1)*perPage).map(c=>({customerNo:String(c.customer_no||''),name:c.name||'',tel:c.tel||'',registeredAt:_fmtDateJp(c.registered_at),status:c.status||'normal',ngTherapists:(c.ng_therapists||[]).join(','),cancelCount:Number(c.cancel_count||0),lastCancelDate:c.last_cancel_date||'',memo:c.memo||'',row:c.id,historyOnly:!!c._historyOnly,selectedTherapistNg:(c.ng_therapists||[]).includes(therapist.name)}));
+  return {list,total:filtered.length,page,perPage};
+}
+
 async function apiGet(action, params = {}) {
   switch(action) {
 
@@ -4125,6 +4158,7 @@ case 'sendReminderToOne': {
     }
 
     case 'getCustomerMasterList': {
+      if (params.therapistId) return _getTherapistCustomerMaster(params);
       const search  = (params.search || '').toLowerCase();
       const page    = Number(params.page || 0);
       const perPage = 500;
@@ -10870,19 +10904,30 @@ async function saveCustomerMemo() {
 // 顧客マスタ（管理者）
 // ============================================================
 let _customerMasterPage = 0;
+let _customerMasterRequest = 0;
 
 async function loadCustomerMaster(page) {
   if (page === undefined) { _customerMasterPage = 0; page = 0; }
   else _customerMasterPage = page;
-  const el     = document.getElementById('customer-master-list');
+  const request = ++_customerMasterRequest, store = STORE_ID;
+  const el = document.getElementById('customer-master-list'), filter = document.getElementById('master-therapist-filter');
   const search = (document.getElementById('master-search').value || '').trim();
-  el.innerHTML = '読み込み中...';
+  el.textContent = '読み込み中...';
   try {
-    const res = await apiGet('getCustomerMasterList', { search, page });
-    renderCustomerMaster(el, res.list, res.total, res.page, res.perPage);
-  } catch(e) {
-    el.innerHTML = '<p style="color:red">' + e.message + '</p>';
-  }
+    if(filter.dataset.store !== store){
+      const {data,error}=await _sb.from('therapists').select('id,name').eq('store_id',store).eq('active',true).order('name');
+      if(error)throw new Error(error.message);
+      if(request!==_customerMasterRequest||store!==STORE_ID)return;
+      filter.replaceChildren();
+      const all=document.createElement('option');all.value='';all.textContent='すべてのセラピスト';filter.append(all);
+      for(const t of data||[]){const option=document.createElement('option');option.value=t.id;option.textContent=t.name;filter.append(option);}
+      filter.dataset.store=store;
+    }
+    const therapistId=filter.value;
+    const res=await apiGet('getCustomerMasterList',{search,page,therapistId});
+    if(request!==_customerMasterRequest||store!==STORE_ID||filter.value!==therapistId)return;
+    renderCustomerMaster(el,res.list,res.total,res.page,res.perPage);
+  } catch(e) {if(request===_customerMasterRequest&&store===STORE_ID)el.textContent='顧客一覧を取得できませんでした: '+e.message;}
 }
 
 function renderCustomerMaster(el, data, total, page, perPage) {
@@ -10896,6 +10941,7 @@ function renderCustomerMaster(el, data, total, page, perPage) {
     return;
   }
   const statusBadge = s => {
+    if (s === '未登録') return '<span class="badge badge-gray">マスタ未登録</span>';
     if (s === '出禁') return '<span class="badge badge-red">出禁</span>';
     if (s === 'NG')   return '<span class="badge badge-red">NG</span>';
     if (s === '注意') return '<span style="background:#fef3c7;color:#92400e;padding:2px 8px;border-radius:20px;font-size:11px;font-weight:600">注意</span>';
@@ -10937,7 +10983,7 @@ function renderCustomerMaster(el, data, total, page, perPage) {
           <tr>
             <td>${c.name}様</td>
             <td style="font-size:12px">${c.tel || '-'}</td>
-            <td>${statusBadge(c.status)}</td>
+            <td>${statusBadge(c.status)}${c.selectedTherapistNg ? ' <span class="badge badge-red">このセラピストはNG</span>' : ''}</td>
             <td style="font-size:12px;text-align:center">${cancelBadge}</td>
             <td style="font-size:12px;color:var(--muted)">${c.ngTherapists || '-'}</td>
             <td style="font-size:11px;color:var(--muted);max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${c.memo || ''}">${c.memo ? '📝 ' + c.memo : '-'}</td>
@@ -10945,9 +10991,10 @@ function renderCustomerMaster(el, data, total, page, perPage) {
               <button class="btn btn-secondary btn-sm"
                 data-no="${String(c.customerNo)}" data-tel="${(c.tel||'').replace(/'/g,'&#39;')}" data-name="${c.name.replace(/'/g,'&#39;')}"
                 onclick="openCustomerDetail(this.dataset.no,this.dataset.tel,this.dataset.name)">詳細</button>
-              <button class="btn btn-secondary btn-sm" style="margin-left:4px"
+              ${c.historyOnly ? '<span style="font-size:11px;color:var(--muted)">詳細から顧客情報を確認</span>' : `              <button class="btn btn-secondary btn-sm" style="margin-left:4px"
                 data-no="${String(c.customerNo)}"
-                onclick="editMasterCustomer(this.dataset.no,'${c.name}','${(c.tel||'').replace(/'/g,'&#39;')}','${c.status||'normal'}','${(c.ngTherapists||'').replace(/'/g,'&#39;')}')">編集</button>
+                onclick="editMasterCustomer(this.dataset.no,'${c.name}','${(c.tel||'').replace(/'/g,'&#39;')}','${c.status||'normal'}','${(c.ngTherapists||'').replace(/'/g,'&#39;')}')">編集</button>`}
+
             </td>
           </tr>`;
           }).join('')}
