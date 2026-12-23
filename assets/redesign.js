@@ -28,7 +28,24 @@ if(window.__SALON_REDESIGN__ === true){
   const heading=document.createElement('section');heading.id='rd-page-heading';heading.innerHTML='<div class="rd-notice"><span>SALON DESK</span><a href="/ranking.html">ランキング</a></div><h1 class="rd-page-title" id="rd-title">予約管理</h1><div class="rd-page-caption" id="rd-caption">店舗管理</div>';main.prepend(heading);
   const tabs=document.createElement('div');tabs.id='rd-settlement-tabs';tabs.hidden=true;tabs.innerHTML=[['payroll','給料・LINE送信'],['collection','回収管理'],['report','売上確認']].map(([id,label])=>`<button data-finance="${id}">${label}</button>`).join('')+'<button class="rd-cash-action" data-finance-cash>金庫</button>';heading.after(tabs);tabs.addEventListener('click',e=>{if(e.target.closest('[data-finance-cash]')){window.openCashManagement();return;}const b=e.target.closest('[data-finance]');if(b)openFinance(b.dataset.finance);});
   const home=document.createElement('div');home.className='page';home.id='page-home';tabs.after(home);
-  const bottom=document.createElement('nav');bottom.id='rd-bottom';bottom.setAttribute('aria-label','管理者メニュー');bottom.innerHTML=[['home','⌂','ホーム'],['reservation','▦','予約'],['shift-calendar','▤','シフト'],['settlement','▥','精算'],['menu','☰','メニュー']].map(([id,i,label])=>`<button data-page="${id}"><span aria-hidden="true">${i}</span>${label}</button>`).join('');document.body.append(bottom);bottom.addEventListener('click',e=>{const b=e.target.closest('[data-page]');if(b)b.dataset.page==='menu'?showMenu():window.showPage(b.dataset.page);});
+  const bottom=document.createElement('nav');bottom.id='rd-bottom';bottom.setAttribute('aria-label','管理者メニュー');bottom.innerHTML=[['home','⌂','ホーム'],['reservation','▦','予約'],['shift-calendar','▤','シフト'],['settlement','▥','精算'],['menu','☰','メニュー']].map(([id,i,label])=>`<button data-page="${id}"><span aria-hidden="true">${i}</span>${label}</button>`).join('');document.body.append(bottom);
+  // iPhoneでも各ボタン自身でクリックを受け、全メニューと同じ既存ナビを使う。
+  let userNavigated=false;
+  function activateNavigation(id){
+    const button=$(id);
+    if(!button||button.disabled||!visible(button))return;
+    userNavigated=true;
+    button.click();
+  }
+  nav.addEventListener('click',()=>{userNavigated=true;},true);
+  const bottomTargets={home:'tab-home',reservation:'tab-reservation','shift-calendar':'tab-shift-calendar',settlement:'tab-payroll'};
+  for(const button of bottom.querySelectorAll('button')){
+    button.type='button';
+    button.addEventListener('click',()=>{
+      if(button.dataset.page==='menu')showMenu();
+      else activateNavigation(bottomTargets[button.dataset.page]);
+    });
+  }
   // Two legacy pages contain the same LINE IDs; use one shared live component.
   const sharedLine=$('master-panel-therapist'),linePage=$('page-line-mgmt');
   const sharedMarker=document.createComment('shared-line-master-location');
@@ -64,9 +81,9 @@ if(window.__SALON_REDESIGN__ === true){
   }
   setInterval(()=>{if(active==='home'&&document.visibilityState==='visible')void loadHome();},60000);
   home.addEventListener('click',e=>{if(e.target.closest('[data-home-refresh]')){void loadHome();return;}const p=e.target.closest('[data-home-page]'),f=e.target.closest('[data-home-finance]'),x=e.target.closest('[data-external]');if(p)window.showPage(p.dataset.homePage);if(f)openFinance(f.dataset.homeFinance);if(x)location.href='/'+x.dataset.external+location.search;});
-  function showMenu(){const old=$('rd-menu');if(old)old.remove();const menu=document.createElement('div');menu.id='rd-menu';const buttons=[...nav.querySelectorAll('button')].filter(b=>visible(b)&&b.id!=='tab-sales-report');menu.innerHTML='<section class="rd-panel" role="dialog" aria-modal="true" aria-label="全メニュー"><div class="rd-panel-header">全メニュー<button data-menu-close>閉じる</button></div><div class="rd-menu-grid">'+buttons.map(b=>`<button data-proxy="${b.id}">${esc(b.textContent)}</button>`).join('')+'<a href="/cash.html'+location.search+'">金庫管理</a><a href="/ranking.html">ランキング</a>'+'</div></section>';document.body.append(menu);menu.addEventListener('click',e=>{const b=e.target.closest('[data-proxy]');if(b){$(b.dataset.proxy).click();menu.remove();}if(e.target===menu||e.target.closest('[data-menu-close]'))menu.remove();});menu.querySelector('button').focus();}
+  function showMenu(){const old=$('rd-menu');if(old)old.remove();const menu=document.createElement('div');menu.id='rd-menu';const buttons=[...nav.querySelectorAll('button')].filter(b=>visible(b)&&b.id!=='tab-sales-report');menu.innerHTML='<section class="rd-panel" role="dialog" aria-modal="true" aria-label="全メニュー"><div class="rd-panel-header">全メニュー<button data-menu-close>閉じる</button></div><div class="rd-menu-grid">'+buttons.map(b=>`<button data-proxy="${b.id}">${esc(b.textContent)}</button>`).join('')+'<a href="/cash.html'+location.search+'">金庫管理</a><a href="/ranking.html">ランキング</a>'+'</div></section>';document.body.append(menu);menu.addEventListener('click',e=>{const b=e.target.closest('[data-proxy]');if(b){activateNavigation(b.dataset.proxy);menu.remove();}if(e.target===menu||e.target.closest('[data-menu-close]'))menu.remove();});menu.querySelector('button').focus();}
   document.addEventListener('keydown',e=>{if(e.key==='Escape'){$('rd-menu')?.remove();$('rd-events')?.remove();}});
-  window.addEventListener('DOMContentLoaded',()=>{const timer=setInterval(()=>{if($('main-app').style.display!=='none'){clearInterval(timer);if(!document.body.classList.contains('therapist-mode'))window.showPage('home');}},50);setTimeout(()=>clearInterval(timer),10000);});
+  window.addEventListener('DOMContentLoaded',()=>{const timer=setInterval(()=>{if($('main-app').style.display!=='none'){clearInterval(timer);if(!userNavigated&&!document.body.classList.contains('therapist-mode'))window.showPage('home');}},50);setTimeout(()=>clearInterval(timer),10000);});
 })();
 
 
