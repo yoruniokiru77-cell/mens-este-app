@@ -13,7 +13,7 @@
     const matches=(row,t)=>row.therapist_id?row.therapist_id===t.id:row.therapist_name===t.name;
     return therapists.filter(t=>t.active!==false&&working.some(s=>matches(s,t))).map(t=>{
       const windows=working.filter(s=>matches(s,t)).map(s=>{const start=minuteOf(s.start_time,cutoff);let end=minuteOf(s.end_time,cutoff);if(end<=start)end+=1440;return{start,end,room:s.room_name||''};}).sort((a,b)=>a.start-b.start);
-      const bookings=reservations.filter(r=>r.status!=='cancelled'&&matches(r,t)).map(r=>{const start=Math.round((isoTime(r.date)-base)/MINUTE),duration=Number(r.course_min)||60;return{start,end:start+duration,duration,pending:!!(r.is_hime&&!r.is_hime_approved)};}).filter(r=>Number.isFinite(r.start)).sort((a,b)=>a.start-b.start);
+      const bookings=reservations.filter(r=>r.status!=='cancelled'&&matches(r,t)).map(r=>{const start=Math.round((isoTime(r.date)-base)/MINUTE),duration=Number(r.course_min)||60;return{id:r.id,start,end:start+duration,duration,pending:!!(r.is_hime&&!r.is_hime_approved)};}).filter(r=>Number.isFinite(r.start)).sort((a,b)=>a.start-b.start);
       const raw=t.interval??t.interval_min;const interval=raw==null?30:Math.max(0,Number(raw)||0);
       let earliest=null;
       for(const shift of windows){let candidate=Math.max(nowMin,shift.start);if(candidate>=shift.end)continue;
