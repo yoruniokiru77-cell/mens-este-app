@@ -39,6 +39,13 @@ if(window.__SALON_REDESIGN__ === true){
   }
   nav.addEventListener('click',()=>{userNavigated=true;},true);
   const bottomTargets={home:'tab-home',reservation:'tab-reservation','shift-calendar':'tab-shift-calendar',settlement:'tab-payroll'};
+  const wireBottomNavigation=()=>{
+    bottom.style.pointerEvents='auto';
+    for(const button of bottom.querySelectorAll('button')){
+      button.style.pointerEvents='auto';
+      button.style.touchAction='manipulation';
+    }
+  };
   for(const button of bottom.querySelectorAll('button')){
     button.type='button';
     button.addEventListener('click',()=>{
@@ -46,6 +53,9 @@ if(window.__SALON_REDESIGN__ === true){
       else activateNavigation(bottomTargets[button.dataset.page]);
     });
   }
+  window.addEventListener('pageshow',wireBottomNavigation);
+  document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')wireBottomNavigation();});
+  wireBottomNavigation();
   // Two legacy pages contain the same LINE IDs; use one shared live component.
   const sharedLine=$('master-panel-therapist'),linePage=$('page-line-mgmt');
   const sharedMarker=document.createComment('shared-line-master-location');
